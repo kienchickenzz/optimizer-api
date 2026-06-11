@@ -33,60 +33,73 @@ RELATION_ZIP_CLUSTER_CAN_HANDLE = %i[
 ].freeze
 
 module OptimizerWrapper
-  def self.wrapper_vrp(api_key, profile, vrp, checksum, job_id = nil)
-    inapplicable_services = []
-    apply_zones(vrp)
-    adjust_vehicles_duration(vrp)
+    # Main entry point for VRP optimization processing.
+    # Routes the VRP problem to the appropriate solver service based on profile configuration.
+    #
+    # @param api_key [String] API key for authentication and job tracking
+    # @param profile [Hash] Profile configuration containing service definitions and queue settings
+    # @param vrp [Models::Vrp] The Vehicle Routing Problem instance to solve
+    # @param checksum [String] Checksum for caching and deduplication
+    # @param job_id [String, nil] Optional existing job ID for tracking
+    # @return [String, Hash] Job ID if async, or solution Hash if sync
+    # @raise [UnsupportedProblemError] When no solver service can handle the problem
+    def self.wrapper_vrp(api_key, profile, vrp, checksum, job_id = nil)
+        inapplicable_services = []
+        apply_zones(vrp)
+        adjust_vehicles_duration(vrp)
 
-    Filters.filter(vrp)
+        Filters.filter(vrp)
 
-    vrp.configuration.resolution.repetition ||=
-      if !vrp.configuration.preprocessing.partitions.empty? && vrp.periodic_heuristic?
-        config[:solve][:repetition]
-      else
-        1
-      end
-
-    services_vrps =
-      split_independent_vrp(vrp).map{ |vrp_element|
-        {
-          service: profile[:services][:vrp].find{ |s|
-            inapplicable = config[:services][s].inapplicable_solve?(vrp_element)
-            if inapplicable.empty?
-              log "Select service #{s}"
-              true
+        vrp.configuration.resolution.repetition ||=
+            if !vrp.configuration.preprocessing.partitions.empty? && vrp.periodic_heuristic?
+                config[:solve][:repetition]
             else
-              inapplicable_services << inapplicable
-              log "Skip inapplicable #{s}: #{inapplicable.join(', ')}"
-              false
+                1
             end
-          },
-          vrp: vrp_element,
-          dicho_level: 0,
-          dicho_denominators: [1],
-          dicho_sides: [0]
-        }
-      }
 
-    if services_vrps.any?{ |sv| !sv[:service] }
-      raise UnsupportedProblemError.new('Cannot apply any of the solver services', inapplicable_services)
-    elsif config[:solve][:synchronously] || (
+        services_vrps =
+            split_independent_vrp(vrp).map{ |vrp_element|
+                {
+                    service: profile[:services][:vrp].find{ |s|
+                        inapplicable = config[:services][s].inapplicable_solve?(vrp_element)
+                        if inapplicable.empty?
+                            log "Select service #{s}"
+                            true
+                        else
+                            inapplicable_services << inapplicable
+                            log "Skip inapplicable #{s}: #{inapplicable.join(', ')}"
+                            false
+                        end
+                    },
+                    vrp: vrp_element,
+                    dicho_level: 0,
+                    dicho_denominators: [1],
+                    dicho_sides: [0]
+                }
+            }
+
+        if services_vrps.any?{ |sv| !sv[:service] }
+            raise UnsupportedProblemError.new('Cannot apply any of the solver services', inapplicable_services)
+        elsif config[:solve][:synchronously] || (
             services_vrps.size == 1 &&
             !vrp.configuration.preprocessing.cluster_threshold &&
             config[:services][services_vrps[0][:service]].solve_synchronous?(vrp)
-          )
-      # The job seems easy enough to perform it with the server
-      define_main_process(services_vrps, job_id)
-    else
-      # Delegate the job to a worker (expire is defined resque config)
-      job_id = Job.enqueue_to(profile[:queue], Job, services_vrps: Base64.encode64(Marshal.dump(services_vrps)),
-                                                    api_key: api_key,
-                                                    checksum: checksum,
-                                                    pids: [])
-      JobList.add(api_key, job_id)
-      job_id
+        )
+            # The job seems easy enough to perform it with the server
+            define_main_process(services_vrps, job_id)
+        else
+            # Delegate the job to a worker (expire is defined resque config)
+            job_id = Job.enqueue_to(
+                profile[:queue], 
+                Job, 
+                services_vrps: Base64.encode64(Marshal.dump(services_vrps)),
+                api_key: api_key,
+                checksum: checksum,
+                pids: [])
+            JobList.add(api_key, job_id)
+            job_id
+        end
     end
-  end
 
   def self.define_main_process(services_vrps, job = nil, &block)
     log "--> define_main_process #{services_vrps.size} VRPs"
@@ -627,45 +640,60 @@ module OptimizerWrapper
       }
     end
 
-    def apply_zones(vrp)
-      vrp.zones.each{ |zone|
-        next if zone.allocations.empty?
+      # Applies geographic zone constraints to the VRP by linking vehicles and services via skills.
+      #
+      # This method performs two main operations:
+      # 1. **Vehicle-Zone binding**: Associates vehicles with zones based on allocations,
+      #    then injects zone ID as a skill into each vehicle's skillsets. This ensures
+      #    only allocated vehicles can serve points within that zone.
+      #
+      # 2. **Service-Zone binding**: For each service whose activity point falls inside
+      #    a zone (checked via `zone.inside(lat, lon)`), adds the zone ID as a skill.
+      #    If a zone has multiple allocations and multiple services, creates a `same_route`
+      #    relation to ensure all services in that zone are assigned to the same route.
+      #
+      # @param vrp [Models::Vrp] The VRP instance to mutate
+      # @return [void]
+      # @note This method mutates the vrp object in place (vehicles.skills, services.skills, relations)
+      def apply_zones(vrp)
+          vrp.zones.each{ |zone|
+              next if zone.allocations.empty?
 
-        zone.vehicles =
-          if zone.allocations.size == 1
-            zone.allocations[0].collect{ |vehicle_id| vrp.vehicles.find{ |vehicle| vehicle.id == vehicle_id } }.compact
-          else
-            zone.allocations.collect{ |alloc| vrp.vehicles.find{ |vehicle| vehicle.id == alloc.first } }.compact
-          end
+              zone.vehicles =
+                  if zone.allocations.size == 1
+                      zone.allocations[0].collect{ |vehicle_id| vrp.vehicles.find{ |vehicle| vehicle.id == vehicle_id } }.compact
+                  else
+                      zone.allocations.collect{ |alloc| vrp.vehicles.find{ |vehicle| vehicle.id == alloc.first } }.compact
+                  end
 
-        next if zone.vehicles.compact.empty?
+                next if zone.vehicles.compact.empty?
 
-        zone.vehicles.each{ |vehicle|
-          vehicle.skills.each{ |skillset| skillset << zone[:id].to_sym }
-        }
-      }
+                zone.vehicles.each{ |vehicle|
+                    vehicle.skills.each{ |skillset| skillset << zone[:id].to_sym }
+                }
+          }
 
-      return unless vrp.points.all?(&:location)
+          return unless vrp.points.all?(&:location)
 
-      vrp.zones.each{ |zone|
-        related_ids = vrp.services.collect{ |service|
-          activity_loc = service.activity.point.location
+          vrp.zones.each{ |zone|
+              related_ids = vrp.services.collect{ |service|
+                  activity_loc = service.activity.point.location
 
-          next unless zone.inside(activity_loc.lat, activity_loc.lon)
+                  next unless zone.inside(activity_loc.lat, activity_loc.lon)
 
-          service.skills += [zone[:id].to_sym]
-          service.id
-        }.compact
+                  service.skills += [zone[:id].to_sym]
+                  service.id
+              }.compact
 
-        # Remove zone allocation verification if we need to assign zone without vehicle affectation together
-        next unless zone.allocations.size > 1 && related_ids.size > 1
+              # Remove zone allocation verification if we need to assign zone without vehicle affectation together
+              next unless zone.allocations.size > 1 && related_ids.size > 1
 
-        vrp.relations += [{
-          type: :same_route,
-          linked_ids: related_ids.flatten,
-        }]
-      }
-    end
+              vrp.relations += [{
+                  type: :same_route,
+                  linked_ids: related_ids.flatten,
+              }]
+          }
+      end
 
     def clique_cluster_candidate?(vrp, cluster_threshold)
       cluster_threshold && vrp.matrices.any? && vrp.services.all?(&:activity) && vrp.rests.empty? &&
