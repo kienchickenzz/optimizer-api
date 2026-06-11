@@ -45,3 +45,6 @@ archives/
 *.code-workspace
 TAGS
 *.pyc
+
+**/solargraph
+**/bin

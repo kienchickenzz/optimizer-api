@@ -1,0 +1,12 @@
+{
+  "solargraph.useBundler": false,
+  "solargraph.commandPath": "/home/nguyen-duc-kien/.local/share/mise/installs/ruby/2.5/bin/solargraph",
+  "solargraph.diagnostics": true,
+  "solargraph.formatting": true,
+  "solargraph.hover": true,
+  "solargraph.completion": true,
+  "solargraph.references": true,
+  "solargraph.definitions": true,
+  "solargraph.folding": true,
+  "solargraph.logLevel": "info"
+}

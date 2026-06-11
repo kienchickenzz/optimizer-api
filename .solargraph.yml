@@ -1,0 +1,19 @@
+include:
+  - "**/*.rb"
+exclude:
+  - test/**/*
+  - vendor/**/*
+  - tmp/**/*
+require:
+  - actionpack
+  - activemodel
+  - activesupport
+  - grape
+  - grape-entity
+  - rack
+domains: []
+reporters:
+  - rubocop
+require_paths: []
+plugins: []
+max_files: 5000
